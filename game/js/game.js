@@ -12,11 +12,13 @@ var GP = window.GP = window.GP || {};
   var world = GP.buildWorld(seed);
 
   var canvas = document.getElementById('sky');
-  if (!canvas || !canvas.getContext) {
+  var ctx = canvas && canvas.getContext ? canvas.getContext('2d') : null;
+  if (!ctx) {
+    // No 2D context (unsupported or blocked): show the compatibility
+    // notice instead of crashing on the first draw call.
     document.getElementById('fallback').style.display = 'grid';
     return;
   }
-  var ctx = canvas.getContext('2d');
   var W = 1280, H = 720;
   function resize() {
     var dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -84,13 +86,45 @@ var GP = window.GP = window.GP || {};
 
   // ---- input ------------------------------------------------------------
   var keys = {};
-  var mouse = { x: 0, y: 0, activeAt: -10 };
+  // mouse.control is true only after the player actually moves the
+  // mouse; keyboard steering, starting, restarting and resuming all
+  // clear it, so a stale mouse position can never fight the keys.
+  var mouse = { x: 0, y: 0, activeAt: -10, control: false };
   var clock = 0;
   var GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
                    'Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD'];
+  var STEER_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+                    'KeyW', 'KeyA', 'KeyS', 'KeyD'];
+
+  function clearMouse() {
+    mouse.control = false;
+    mouse.activeAt = -10;
+  }
+  function clearInput() {
+    keys = {};
+    clearMouse();
+  }
+  function resumeRun() {
+    clearMouse();
+    st.mode = 'playing';
+  }
+  // Losing focus mid-flight pauses the run and drops every held key
+  // and the mouse, so the plane cannot fly on (or crash) unattended.
+  // Coming back never resumes by itself: the player presses P/Enter.
+  function autoPause() {
+    if (shot) return;
+    clearInput();
+    if (st.mode === 'playing') {
+      st.mode = 'paused';
+      st.help = false;
+      st.boosting = false;
+      GP.sound.flight(0, 0, false);
+    }
+  }
 
   function startRun() {
     GP.sound.unlock();
+    clearMouse();
     resetRun();
     st.mode = 'playing';
     say('Parcel run away!', 'Thread the golden hoop — then the next, and the next.', 3.2);
@@ -120,6 +154,9 @@ var GP = window.GP = window.GP || {};
     var onControl = tag === 'BUTTON' || tag === 'INPUT' ||
                     tag === 'SELECT' || tag === 'TEXTAREA';
     if (!onControl && GAME_KEYS.indexOf(ev.code) >= 0) ev.preventDefault();
+    // Keyboard steering takes over: the mouse only steers again after
+    // the player deliberately moves it again.
+    if (STEER_KEYS.indexOf(ev.code) >= 0) clearMouse();
     if (ev.repeat) { keys[ev.code] = true; return; }
     keys[ev.code] = true;
     GP.sound.unlock();
@@ -130,13 +167,13 @@ var GP = window.GP = window.GP || {};
       if (onControl) return;
       ev.preventDefault();
       if (st.mode === 'title' || st.mode === 'won' || st.mode === 'lost') startRun();
-      else if (st.mode === 'paused') st.mode = 'playing';
+      else if (st.mode === 'paused') resumeRun();
       return;
     }
     if (ev.code === 'KeyR' && st.mode !== 'title') { startRun(); return; }
     if (ev.code === 'KeyP' || ev.code === 'Escape') {
       if (st.mode === 'playing') st.mode = 'paused';
-      else if (st.mode === 'paused') st.mode = 'playing';
+      else if (st.mode === 'paused') resumeRun();
       return;
     }
     if (ev.code === 'KeyM') {
@@ -154,9 +191,13 @@ var GP = window.GP = window.GP || {};
     }
   });
   window.addEventListener('keyup', function (ev) { keys[ev.code] = false; });
-  window.addEventListener('blur', function () { keys = {}; });
+  window.addEventListener('blur', autoPause);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) autoPause();
+  });
   window.addEventListener('mousemove', function (ev) {
     mouse.x = ev.clientX; mouse.y = ev.clientY; mouse.activeAt = clock;
+    mouse.control = true;
   });
   window.addEventListener('mousedown', function () {
     GP.sound.unlock();
@@ -187,7 +228,11 @@ var GP = window.GP = window.GP || {};
                     (keys.ArrowLeft || keys.KeyA ? 1 : 0);
     var pitchInput = (keys.ArrowUp || keys.KeyW ? 1 : 0) -
                      (keys.ArrowDown || keys.KeyS ? 1 : 0);
-    var mouseFresh = clock - mouse.activeAt < 2.5;
+    // While the keys are steering, invalidate the mouse every frame:
+    // even a mouse moved during the key press must move again after
+    // the keys are released before it can steer.
+    if (bankInput !== 0 || pitchInput !== 0) clearMouse();
+    var mouseFresh = mouse.control && clock - mouse.activeAt < 2.5;
     var rollTarget;
     if (bankInput !== 0) {
       rollTarget = bankInput * 0.98;
